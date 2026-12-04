@@ -23,6 +23,9 @@ STAGE_ACCEPTED = "accepted"
 STAGE_HANDSHAKE = "handshake"
 STAGE_READY = "ready"
 
+# Bytes streamed to the client per write when serving an artifact range.
+SEND_BLOCK = 64 * 1024
+
 
 @dataclass
 class EndpointProfile:
@@ -32,6 +35,13 @@ class EndpointProfile:
     fail_handshake: bool = False  # abort the TLS handshake
     bad_certificate: bool = False  # present a certificate the client cannot trust
     refuse_connections: bool = False  # stop listening, so TCP connects are refused
+    # Artifact served on this endpoint.  A different version on the two
+    # endpoints is exactly the "one route is stale" scenario.
+    served_version: str = ""
+    # Fault injection for the segmented fetch: a raw Range interval that
+    # replaces the requested one, and an early cut-off after N body bytes.
+    range_override: str = ""
+    interrupt_after: int = 0
 
     def describe(self) -> dict:
         return {
@@ -39,15 +49,33 @@ class EndpointProfile:
             "fail_handshake": self.fail_handshake,
             "bad_certificate": self.bad_certificate,
             "refuse_connections": self.refuse_connections,
+            "served_version": self.served_version,
+            "range_override": self.range_override,
+            "interrupt_after": self.interrupt_after,
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "EndpointProfile":
+    def from_dict(cls, data: dict, base: "EndpointProfile | None" = None) -> "EndpointProfile":
+        """Build a profile; unspecified keys keep the ``base`` values."""
+        base = base or cls()
+        raw_interrupt = data.get("interrupt_after", base.interrupt_after)
+        interrupt_after = int(raw_interrupt or 0)
+        if interrupt_after < 0:
+            raise ValueError("interrupt_after must not be negative")
         return cls(
-            handshake_delay=max(0.0, float(data.get("handshake_delay", 0.0) or 0.0)),
-            fail_handshake=bool(data.get("fail_handshake")),
-            bad_certificate=bool(data.get("bad_certificate")),
-            refuse_connections=bool(data.get("refuse_connections")),
+            handshake_delay=max(
+                0.0, float(data.get("handshake_delay", base.handshake_delay) or 0.0)
+            ),
+            fail_handshake=bool(data.get("fail_handshake", base.fail_handshake)),
+            bad_certificate=bool(data.get("bad_certificate", base.bad_certificate)),
+            refuse_connections=bool(
+                data.get("refuse_connections", base.refuse_connections)
+            ),
+            served_version=str(data.get("served_version", base.served_version) or ""),
+            range_override=str(
+                data.get("range_override", base.range_override) or ""
+            ).strip(),
+            interrupt_after=interrupt_after,
         )
 
 
@@ -64,6 +92,11 @@ class ConnectionRecord:
     handshake_ok: bool = False
     requests: int = 0
     note: str = ""
+    served_version: str = ""
+    range_received: str = ""
+    range_served: str = ""
+    status: int | None = None
+    body_bytes: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -75,6 +108,11 @@ class ConnectionRecord:
             "handshake_ok": self.handshake_ok,
             "requests": self.requests,
             "note": self.note,
+            "served_version": self.served_version,
+            "range_received": self.range_received,
+            "range_served": self.range_served,
+            "status": self.status,
+            "body_bytes": self.body_bytes,
         }
 
     # The live socket is not serialised; it is attached at runtime.
@@ -89,6 +127,7 @@ class EndpointState:
     handshakes_ok: int = 0
     handshakes_failed: int = 0
     requests: int = 0
+    served_bytes: int = 0
     last_error: str = ""
 
     def summary(self) -> dict:
@@ -99,6 +138,7 @@ class EndpointState:
             "handshakes_ok": self.handshakes_ok,
             "handshakes_failed": self.handshakes_failed,
             "requests": self.requests,
+            "served_bytes": self.served_bytes,
             "last_error": self.last_error,
         }
 
@@ -115,6 +155,7 @@ class TLSEndpoint:
         ssl_context: ssl.SSLContext,
         untrusted_ssl_context: ssl.SSLContext | None = None,
         profile: EndpointProfile | None = None,
+        artifacts: object | None = None,
     ) -> None:
         self.name = name
         self.family = family
@@ -123,6 +164,7 @@ class TLSEndpoint:
         self.port = port
         self.ssl_context = ssl_context
         self.untrusted_ssl_context = untrusted_ssl_context
+        self.artifacts = artifacts
         self.profile = profile or EndpointProfile()
         self.state = EndpointState()
         self._lock = threading.RLock()
@@ -382,7 +424,7 @@ class TLSEndpoint:
                 record.note = "TLS handshake failed (client closed or rejected)"
 
     def _serve_request(self, tls: ssl.SSLSocket, record: ConnectionRecord) -> None:
-        """Read exactly the request the client chose to send, then answer it."""
+        """Read the request the client chose to send, then answer it."""
         buffer = b""
         deadline = time.monotonic() + 5.0
         while not self._stop.is_set() and time.monotonic() < deadline:
@@ -406,31 +448,229 @@ class TLSEndpoint:
             self.state.requests += 1
             record.requests += 1
             record.note = "download request received"
-        body = b"sample-artifact:rehearsal-ok\n"
+        request_line, headers = _parse_request(buffer)
+        self._respond(tls, record, request_line, headers)
+
+    # -- artifact serving --------------------------------------------------
+    def _respond(
+        self, tls: ssl.SSLSocket, record: ConnectionRecord, request_line: str, headers: dict[str, str]
+    ) -> None:
+        """Answer a request.  A version probe (``HEAD``) describes the artifact
+        with no body; a ranges request asks for one half of it and gets 206.
+        The dialing rehearsal's probe path keeps its original canned reply."""
+        parts = request_line.split()
+        method = parts[0] if parts else ""
+        path = parts[1] if len(parts) > 1 else ""
+        if path and path != "/artifact":
+            self._serve_probe(tls, record)
+            return
+        heads_only = method.upper() == "HEAD"
+        artifact = None
+        if self.artifacts is not None and self.profile.served_version:
+            artifact = self.artifacts.get(self.profile.served_version)
+        if artifact is None:
+            self._serve_probe(tls, record)
+            return
+
+        record.served_version = artifact.version
+        requested = headers.get("range", "")
+        record.range_received = requested or "(none)"
+        if not requested:
+            # Version probe: advertise the whole artifact, no body.
+            self._send_headers(
+                tls,
+                record,
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/octet-stream\r\n"
+                b"Accept-Ranges: bytes\r\n"
+                b"ETag: " + artifact.etag.encode() + b"\r\n"
+                b"Content-Length: " + str(artifact.length).encode() + b"\r\n\r\n",
+            )
+            record.status = 200
+            record.body_bytes = 0
+            return
+
+        profile = self.profile
+        effective_range = profile.range_override or requested
+        if effective_range != requested:
+            record.note = f"injected range {profile.range_override}"
+        bounds = _parse_range(effective_range, artifact.length)
+        if bounds is None:
+            self._send_headers(
+                tls,
+                record,
+                b"HTTP/1.1 416 Range Not Satisfiable\r\n"
+                b"Content-Range: bytes */" + str(artifact.length).encode() + b"\r\n"
+                b"Content-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            record.status = 416
+            record.range_served = requested
+            return
+        start, end = bounds
+        served = f"{start}-{end}/{artifact.length}"
+        record.range_served = f"bytes {served}"
+        body = (
+            b"HTTP/1.1 206 Partial Content\r\n"
+            b"Content-Type: application/octet-stream\r\n"
+            b"Connection: close\r\n"
+            b"Accept-Ranges: bytes\r\n"
+            b"ETag: " + artifact.etag.encode() + b"\r\n"
+            b"Content-Range: bytes " + served.encode() + b"\r\n"
+            b"Content-Length: " + str(end - start + 1).encode() + b"\r\n\r\n"
+        )
+        record.status = 206
+        if not self._send_headers(tls, record, body):
+            return
+        if not heads_only:
+            self._send_body(tls, record, artifact.path, start, end)
+
+    def _serve_probe(self, tls: ssl.SSLSocket, record: ConnectionRecord) -> None:
+        """Fallback for endpoints with no artifacts: the original canned reply."""
         payload = (
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: application/octet-stream\r\n"
             b"Connection: close\r\n"
-            b"Content-Length: "
-            + str(len(body)).encode()
-            + b"\r\n\r\n"
-            + body
+            b"Content-Length: 30\r\n\r\n"
+            b"sample-artifact:rehearsal-ok\n"
         )
+        record.status = 200
+        self._send_headers(tls, record, payload)
+
+    def _send_headers(
+        self, tls: ssl.SSLSocket, record: ConnectionRecord, payload: bytes
+    ) -> bool:
         sent = 0
         deadline = time.monotonic() + 2.0
         while sent < len(payload) and time.monotonic() < deadline:
+            if self._stop.is_set():
+                return False
             try:
                 sent += tls.send(payload[sent:])
             except (ssl.SSLWantWriteError, BlockingIOError):
                 select.select([], [tls], [], 0.05)
             except (ssl.SSLError, OSError):
-                return
+                return False
+        return sent == len(payload)
+
+    def _send_body(
+        self,
+        tls: ssl.SSLSocket,
+        record: ConnectionRecord,
+        path: str,
+        start: int,
+        end: int,
+    ) -> None:
+        """Stream the requested interval from disk in fixed-size chunks.
+
+        Memory use is bounded by ``SEND_BLOCK`` regardless of the interval
+        size.  ``interrupt_after`` deliberately cuts the stream short.
+        """
+        wanted = end - start + 1
+        sent = 0
+        try:
+            handle = open(path, "rb")
+        except OSError as exc:
+            record.note = f"artifact unreadable: {exc}"
+            return
+        try:
+            with handle:
+                handle.seek(start)
+                while sent < wanted and not self._stop.is_set():
+                    take = min(SEND_BLOCK, wanted - sent)
+                    chunk = handle.read(take)
+                    if not chunk:
+                        break
+                    if (
+                        self.profile.interrupt_after > 0
+                        and sent + len(chunk) > self.profile.interrupt_after
+                    ):
+                        chunk = chunk[: self.profile.interrupt_after - sent]
+                        _write_all(tls, chunk)
+                        sent += len(chunk)
+                        record.note = "injected transfer interruption"
+                        break
+                    if not _write_all(tls, chunk):
+                        record.note = "client closed during body transfer"
+                        break
+                    sent += len(chunk)
+        finally:
+            record.body_bytes = sent
+            with self._lock:
+                self.state.served_bytes += sent
+        if sent < wanted and not record.note:
+            record.note = f"body sent short: {sent} of {wanted} bytes"
 
 
 def _format_peer(peer) -> str:
     if isinstance(peer, tuple) and peer:
         return str(peer[0])
     return str(peer)
+
+
+def _parse_request(raw: bytes) -> tuple[str, dict[str, str]]:
+    """Return the request line and a lower-cased header map."""
+    head = raw.split(b"\r\n\r\n", 1)[0].split(b"\n\n", 1)[0]
+    lines = head.replace(b"\r\n", b"\n").split(b"\n")
+    request_line = lines[0].decode("latin-1") if lines else ""
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        name, sep, value = line.partition(b":")
+        if not sep:
+            continue
+        headers[name.strip().lower().decode("latin-1")] = value.strip().decode("latin-1")
+    return request_line, headers
+
+
+def _parse_range(value: str, length: int) -> tuple[int, int] | None:
+    """Parse a single byte range.
+
+    Accepts both the request syntax ``Range: bytes=0-99`` and the response
+    syntax ``Content-Range: bytes 0-99/1234``; the latter form is used by the
+    page's fault injection.
+    """
+    if not value:
+        return None
+    text = value.strip()
+    lower = text.lower()
+    if not lower.startswith("bytes"):
+        return None
+    spec = text[5:].lstrip(" =")
+    if "/" in spec:
+        spec = spec.split("/", 1)[0]
+    spec = spec.strip()
+    if not spec or "," in spec:
+        return None  # empty or multiple ranges are not modelled
+    first, _, last = spec.partition("-")
+    try:
+        if first:
+            start = int(first)
+            end = int(last) if last else length - 1
+            if start < 0 or start >= length or end < start:
+                return None
+            return start, min(end, length - 1)
+        if last:  # suffix range: last N bytes
+            count = int(last)
+            if count <= 0:
+                return None
+            start = max(0, length - count)
+            return start, length - 1
+    except ValueError:
+        return None
+    return None
+
+
+def _write_all(tls: ssl.SSLSocket, data: bytes) -> bool:
+    """Write ``data`` fully; return False if the peer went away."""
+    sent = 0
+    deadline = time.monotonic() + 2.0
+    while sent < len(data) and time.monotonic() < deadline:
+        try:
+            sent += tls.send(data[sent:])
+        except (ssl.SSLWantWriteError, BlockingIOError):
+            select.select([], [tls], [], 0.05)
+        except (ssl.SSLError, OSError):
+            return False
+    return sent == len(data)
 
 
 def _close_quietly(sock: socket.socket) -> None:

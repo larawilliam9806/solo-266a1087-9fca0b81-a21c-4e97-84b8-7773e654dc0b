@@ -111,3 +111,39 @@ button:disabled { opacity: 0.55; cursor: progress; }
 .bad { color: var(--bad); }
 .ok { color: var(--ok); }
 .warn { color: var(--warn); }
+
+.artifact-grid {
+  display: grid;
+  gap: 0.9rem;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  margin-bottom: 0.9rem;
+}
+.artifact-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 0.8rem 0.9rem;
+}
+.artifact-card dl { margin-bottom: 0.5rem; }
+.artifact-card .sha, .break { overflow-wrap: anywhere; word-break: break-all; }
+
+select {
+  font: inherit; color: var(--ink); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 7px; padding: 0.4rem 0.5rem;
+}
+select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+input[type="text"] {
+  font: inherit; color: var(--ink); background: transparent;
+  border: 1px solid var(--line); border-radius: 7px; padding: 0.4rem 0.5rem;
+}
+input[type="radio"] { width: 1rem; height: 1rem; accent-color: var(--accent); }
+
+.package {
+  border: 1px solid var(--ok);
+  border-radius: 9px;
+  padding: 0.8rem 0.9rem;
+  margin: 0.9rem 0;
+  box-shadow: inset 0 0 0 1px var(--ok);
+}
+.package .actions, .package button { margin-top: 0.4rem; }
+
+#fetch-ipv6 dl dd, #fetch-ipv4 dl dd { overflow-wrap: anywhere; }

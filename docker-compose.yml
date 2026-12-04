@@ -12,6 +12,8 @@ services:
       REHEARSAL_IPV4_PORT: "8444"
       REHEARSAL_BACKUP_DELAY: "0.30"
       REHEARSAL_TOTAL_DEADLINE: "3.0"
+      REHEARSAL_ARTIFACT_SIZE: "1048576"
+      REHEARSAL_FETCH_TIMEOUT: "20"
     networks:
       - rehearsal
     restart: unless-stopped

@@ -100,6 +100,90 @@
     </div>
   </section>
 
+  <section class="panel" id="artifact-fetch">
+    <h2>分段下载演练</h2>
+    <p class="hint">
+      两路端点内置同名、同长度的两个版本；可为两路分别选择上架的版本，并选定本轮要拉的版本。
+      选定版本的清单（长度、强 ETag、SHA-256）是唯一准绳：预检版本一致后，IPv6 与 IPv4
+      经 TLS 校验各自并行拉取一半（HTTP Range 206），在磁盘上合并并核对整包摘要，吻合才开放下载。
+    </p>
+
+    <div class="artifact-grid">
+      {% for art in artifacts %}
+      <div class="artifact-card" data-version="{{ art.version }}">
+        <h3>{{ art.label }}</h3>
+        <dl class="facts">
+          <dt>文件名</dt><dd class="mono">{{ art.filename }}</dd>
+          <dt>长度</dt><dd class="mono">{{ art.length }} 字节</dd>
+          <dt>强 ETag</dt><dd class="mono">{{ art.etag }}</dd>
+          <dt>SHA-256</dt><dd class="mono sha">{{ art.sha256 }}</dd>
+          <dt>IPv6 区间</dt><dd class="mono">bytes {{ art.ranges.ipv6.start }}-{{ art.ranges.ipv6.end }}</dd>
+          <dt>IPv4 区间</dt><dd class="mono">bytes {{ art.ranges.ipv4.start }}-{{ art.ranges.ipv4.end }}</dd>
+        </dl>
+        <label class="check">
+          <input type="radio" name="target_version" value="{{ art.version }}"
+                 {% if loop.last %}checked{% endif %}>
+          本轮拉取该版本
+        </label>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="grid profiles">
+      {% for ep in [ipv6, ipv4] %}
+      <fieldset data-endpoint="{{ ep.name }}" id="serve-{{ ep.name }}">
+        <legend>{{ ep.family }} 上架版本</legend>
+        <label>该路提供
+          <select name="{{ ep.name }}_served_version">
+            {% for art in artifacts %}
+            <option value="{{ art.version }}"
+                    {% if ep.profile.served_version == art.version %}selected{% endif %}>
+              {{ art.label }}
+            </option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>区间注入（留空表示按请求应答）
+          <input type="text" name="{{ ep.name }}_range_override" placeholder="例如 bytes 0-999/1048576"
+                 value="{{ ep.profile.range_override }}">
+        </label>
+        <label>正文传输在第 N 字节后中断（0 表示不中断）
+          <input type="number" name="{{ ep.name }}_interrupt_after" min="0" step="1"
+                 value="{{ ep.profile.interrupt_after }}">
+        </label>
+      </fieldset>
+      {% endfor %}
+    </div>
+
+    <div class="actions">
+      <button type="button" id="fetch-run" class="primary">开始分段下载</button>
+      <button type="button" id="fetch-reset">清除本轮结果</button>
+      <span id="fetch-status" class="status" role="status"></span>
+    </div>
+
+    <div id="fetch-verdict" class="verdict hidden"></div>
+
+    <div class="grid two">
+      <div class="dial-card" id="fetch-ipv6">
+        <h3>IPv6 分片</h3>
+        <dl class="facts"></dl>
+      </div>
+      <div class="dial-card" id="fetch-ipv4">
+        <h3>IPv4 分片</h3>
+        <dl class="facts"></dl>
+      </div>
+    </div>
+
+    <div id="fetch-package" class="package hidden">
+      <dl class="facts"></dl>
+      <button type="button" id="fetch-download" class="primary">下载合并后的整包</button>
+      <span class="hint">只有整包摘要与清单吻合时才可下载。</span>
+    </div>
+
+    <h3>分段下载时间线</h3>
+    <ol id="fetch-timeline" class="timeline"></ol>
+  </section>
+
   <section class="panel">
     <h2>拨号与握手结果</h2>
     <div id="verdict" class="verdict hidden"></div>
@@ -132,7 +216,9 @@
 <script>
 window.REHEARSAL = {
   initialState: {{ {'ipv6': ipv6, 'ipv4': ipv4} | tojson }},
-  initialResult: {{ result | tojson }}
+  initialResult: {{ result | tojson }},
+  artifacts: {{ artifacts | tojson }},
+  initialFetch: {{ fetch_result | tojson }}
 };
 </script>
 <script src="{{ url_for('static', filename='app.js') }}"></script>

@@ -5,6 +5,22 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 const familyLabels = { ipv6: "IPv6", ipv4: "IPv4" };
 
+const fetchReasonText = {
+  version_mismatch: "版本与清单不符",
+  unexpected_status: "HTTP 状态不符",
+  bad_content_range: "返回区间不符",
+  short_body: "正文实收字节与区间不符",
+  transfer_interrupted: "传输中断",
+  tls_failed: "TLS/证书校验失败",
+  timeout: "超出时限",
+  cancelled: "另一路失败后终止",
+};
+
+function fmtBytes(value) {
+  if (value === null || value === undefined) return "—";
+  return `${value} 字节`;
+}
+
 function verdictText(verdict) {
   switch (verdict) {
     case "ipv6": return "IPv6 连接获胜，已发出唯一下载请求";
@@ -72,7 +88,7 @@ function renderEndpoints(state) {
           (endpoint.listening ? "" : ' <span class="bad">未监听</span>');
       }
     }
-    const fieldset = $(`fieldset[data-endpoint="${name}"]`);
+    const fieldset = $(`#round-form fieldset[data-endpoint="${name}"]`);
     if (fieldset && !fieldset.dataset.touched) {
       const profile = endpoint.profile;
       $('input[name="' + name + '_handshake_delay"]', fieldset).value = profile.handshake_delay;
@@ -233,5 +249,202 @@ for (const input of $$("#round-form input")) {
   });
 }
 
+function readFetchForm() {
+  const payload = {};
+  const selected = $('input[name="target_version"]:checked');
+  payload.version = selected ? selected.value : null;
+  for (const name of ["ipv6", "ipv4"]) {
+    payload[name] = {
+      served_version: $(`select[name="${name}_served_version"]`).value,
+      range_override: $(`input[name="${name}_range_override"]`).value.trim(),
+      interrupt_after: Number($(`input[name="${name}_interrupt_after"]`).value) || 0,
+    };
+  }
+  return payload;
+}
+
+function fetchRouteFacts(route) {
+  const rows = [];
+  const statusText = {
+    ok: "已完成并校验",
+    failed: "失败",
+    fetching: "拉取中",
+    ready: "预检通过",
+    abandoned: "本轮终止",
+    not_run: "未运行",
+  };
+  rows.push(["结果", statusText[route.status] || route.status]);
+  rows.push(["请求区间", route.requested_range || "—"]);
+  rows.push(["返回区间", route.content_range || "—"]);
+  rows.push(["Content-Length", fmtBytes(route.content_length)]);
+  rows.push(["实收字节数", fmtBytes(route.received)]);
+  rows.push(["HTTP 状态", route.status_code === null ? "—" : String(route.status_code)]);
+  rows.push(["ETag", route.etag || "—"]);
+  rows.push(["耗时", fmtMs(route.elapsed_ms)]);
+  rows.push(["首字节", fmtMs(route.first_byte_ms)]);
+  if (route.sha256) rows.push(["本路 SHA-256", route.sha256]);
+  if (route.detail) rows.push(["说明", route.detail]);
+  if (route.reason) rows.push(["失败原因", fetchReasonText[route.reason] || route.reason]);
+  return rows;
+}
+
+function renderFetchRoute(cardId, route) {
+  const card = $(`#${cardId}`);
+  if (!card) return;
+  const facts = $("dl", card);
+  facts.innerHTML = "";
+  card.classList.remove("win", "lose");
+  const rows = route ? fetchRouteFacts(route) : [["结果", "未运行"]];
+  if (route && route.status === "ok") card.classList.add("win");
+  if (route && route.status === "failed") card.classList.add("lose");
+  for (const [term, value] of rows) {
+    const dt = document.createElement("dt");
+    dt.textContent = term;
+    const dd = document.createElement("dd");
+    dd.textContent = value;
+    if (value && value.length > 40) dd.classList.add("mono", "break");
+    facts.append(dt, dd);
+  }
+}
+
+function renderFetchResult(result) {
+  const verdict = $("#fetch-verdict");
+  const packageBox = $("#fetch-package");
+  const routes = (result && result.routes) || [];
+  renderFetchRoute("fetch-ipv6", routes.find((r) => r.family === "ipv6"));
+  renderFetchRoute("fetch-ipv4", routes.find((r) => r.family === "ipv4"));
+
+  const timeline = $("#fetch-timeline");
+  timeline.innerHTML = "";
+  for (const entry of (result && result.timeline) || []) {
+    const li = document.createElement("li");
+    li.textContent = `${entry.at_ms.toFixed(1).padStart(7, " ")} ms  ${entry.message}`;
+    timeline.append(li);
+  }
+
+  if (!result) {
+    verdict.className = "verdict hidden";
+    verdict.textContent = "";
+    packageBox.classList.add("hidden");
+    return;
+  }
+
+  verdict.classList.remove("hidden");
+  if (result.ok) {
+    verdict.className = "verdict ok";
+    verdict.textContent = `合包成功：两路各半，整包长度与 SHA-256 均与清单一致。${result.cleanup}`;
+  } else {
+    verdict.className = "verdict bad";
+    const routeLabel = result.failed_route === "combined" ? "合包校验"
+      : (familyLabels[result.failed_route] || result.failed_route);
+    verdict.textContent =
+      `试拉失败（${routeLabel}）：${result.reason_text || result.reason}——${result.detail}。${result.cleanup}`;
+  }
+
+  if (result.ok) {
+    packageBox.classList.remove("hidden");
+    const facts = $("dl", packageBox);
+    facts.innerHTML = "";
+    const rows = [
+      ["文件名", result.download_name],
+      ["长度", fmtBytes(result.combined_length)],
+      ["SHA-256", result.combined_sha256],
+      ["清单 SHA-256", result.version.sha256],
+      ["用时", fmtMs(result.duration_ms)],
+    ];
+    for (const [term, value] of rows) {
+      const dt = document.createElement("dt");
+      dt.textContent = term;
+      const dd = document.createElement("dd");
+      dd.textContent = value;
+      dd.className = "mono break";
+      facts.append(dt, dd);
+    }
+    $("#fetch-download").dataset.url = `/fetch/download?round=${result.round_id || ""}`;
+  } else {
+    packageBox.classList.add("hidden");
+  }
+}
+
+let fetchPoll = null;
+let fetchActive = false;
+
+function stopFetchPolling() {
+  if (fetchPoll !== null) {
+    clearInterval(fetchPoll);
+    fetchPoll = null;
+  }
+}
+
+async function refreshFetchProgress() {
+  try {
+    const state = await (await fetch("/state")).json();
+    if (state.fetch_progress) {
+      for (const route of Object.values(state.fetch_progress)) {
+        renderFetchRoute(`fetch-${route.family}`, route);
+      }
+    }
+    if (!state.fetch_running) {
+      stopFetchPolling();
+      fetchActive = false;
+      $("#fetch-run").disabled = false;
+      $("#fetch-status").textContent = state.fetch_result && state.fetch_result.ok
+        ? "分段下载完成"
+        : "分段下载结束";
+      if (state.fetch_result) renderFetchResult(state.fetch_result);
+    }
+  } catch (_) {
+    /* keep polling; a transient error does not end the round */
+  }
+}
+
+$("#fetch-run").addEventListener("click", async () => {
+  if (fetchActive) return;
+  fetchActive = true;
+  $("#fetch-run").disabled = true;
+  $("#fetch-status").textContent = "正在预检并并行拉取两个分片…";
+  renderFetchResult(null);
+  try {
+    const payload = readFetchForm();
+    if (!payload.version) throw new Error("请先选定本轮要拉的版本");
+    const progress = setInterval(refreshFetchProgress, 300);
+    fetchPoll = progress;
+    const data = await postJson("/fetch", payload);
+    stopFetchPolling();
+    renderAll(data);
+    renderFetchResult(data.result);
+    $("#fetch-status").textContent = data.result.ok ? "分段下载完成，可下载整包" : "分段下载失败，已清理临时文件";
+    fetchActive = false;
+    $("#fetch-run").disabled = false;
+  } catch (error) {
+    stopFetchPolling();
+    fetchActive = false;
+    $("#fetch-run").disabled = false;
+    $("#fetch-status").textContent = `分段下载失败：${error.message}`;
+  }
+});
+
+$("#fetch-reset").addEventListener("click", async () => {
+  if (fetchActive) return;
+  try {
+    await postJson("/fetch/reset");
+    renderFetchResult(null);
+    $("#fetch-status").textContent = "已清除本轮结果与暂存整包";
+  } catch (error) {
+    $("#fetch-status").textContent = `清除失败：${error.message}`;
+  }
+});
+
+$("#fetch-download").addEventListener("click", () => {
+  const url = $("#fetch-download").dataset.url;
+  if (!url) return;
+  window.location.assign(url);
+});
+
 renderAll(window.REHEARSAL.initialState);
 renderAttempts(window.REHEARSAL.initialResult);
+renderFetchResult(window.REHEARSAL.initialFetch);
+if (window.REHEARSAL.initialFetch && window.REHEARSAL.initialFetch.ok) {
+  $("#fetch-download").dataset.url =
+    `/fetch/download?round=${window.REHEARSAL.initialFetch.round_id || ""}`;
+}

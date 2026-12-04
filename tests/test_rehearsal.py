@@ -278,3 +278,14 @@ def test_unknown_profile_keys_are_ignored(client):
     response = test_client.post("/profiles", json={"ipv6": {"unknown": 1}})
     assert response.status_code == 200
     assert response.get_json()["ipv6"]["profile"]["handshake_delay"] == 0.0
+
+
+def test_dialing_rehearsal_still_gets_the_sample_reply(endpoints, certs):
+    """The segmented-fetch artifact path must not shadow the dialer's probe."""
+    ipv6, ipv4 = endpoints
+    result, v6, v4 = run_round(ipv6, ipv4, certs, backup=10.0)
+    assert result.verdict == WINNER_IPV6
+    assert result.request_sent is True
+    # The endpoint answered the single GET with the canned sample response
+    # (HTTP status line + headers + body), so bytes came back to the client.
+    assert result.response_bytes > 0

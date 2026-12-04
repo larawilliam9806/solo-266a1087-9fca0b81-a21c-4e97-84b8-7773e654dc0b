@@ -14,7 +14,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY certs.py dialer.py tls_endpoint.py app.py ./
+COPY certs.py dialer.py tls_endpoint.py artifacts.py segmented_fetch.py app.py ./
 COPY templates ./templates
 COPY static ./static
 
